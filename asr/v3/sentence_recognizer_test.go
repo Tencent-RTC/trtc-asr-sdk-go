@@ -18,6 +18,7 @@ type capturedRequest struct {
 	path        string
 	query       string
 	contentType string
+	headers     http.Header
 	body        []byte
 }
 
@@ -31,6 +32,7 @@ func startHTTPServer(t *testing.T, handler func(w http.ResponseWriter, captured 
 		captured.path = r.URL.Path
 		captured.query = r.URL.RawQuery
 		captured.contentType = r.Header.Get("Content-Type")
+		captured.headers = r.Header.Clone()
 		captured.body = body
 		handler(w, captured)
 	}))

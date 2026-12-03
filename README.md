@@ -25,6 +25,7 @@
 | 实时识别（WebSocket） | `wss://{host}/asr/v3?voice_id=<voice_id>` |
 | 一句话识别 | `POST https://{host}/v3/transcribe` |
 | 录音文件识别 | `POST https://{host}/v3/create_transcription` |
+| 录音文件识别极速版（同步） | `POST https://{host}/v3/flash_transcribe` |
 | 任务查询 | `POST https://{host}/v3/describe_transcription` |
 
 `{host}` 国内站为 `asr.cloud-rtc.com`，国际站为 `asr-intl.cloud-rtc.com`（`credential.SetSite(common.SiteIntl)`）。
@@ -78,13 +79,15 @@ WebSocket 建连后 **3 秒内**发送首帧 JSON：
 | `usersig` | string | 是 | TRTC 签名，identifier = 本次请求的 `request_id`（SDK 按该值签发） |
 | `request_id` | string | 是 | 单次请求 ID，SDK 每次请求自动生成 uuid；响应原样回显、`callback_url` 回调也会带回，是离线对账与排障的钥匙（SDK 不支持自定义） |
 
-HTTP POST body 为对称的 `{"auth":{...},"params":{...}}`，响应扁平化（无 `Response` 外壳）：
+HTTP POST body 为对称的 `{"auth":{...},"params":{...}}`（适用于 `/v3/transcribe`、`/v3/create_transcription`、`/v3/describe_transcription`），响应扁平化（无 `Response` 外壳）：
 
 ```json
 {"code": 0, "message": "success", "request_id": "req-uuid", "result": "识别文本", "audio_duration": 1234}
 ```
 
-> **注意**：v3 离线鉴权失败是 HTTP 200 + `{"code":4002}`，判断结果请以 body 的 `code` 为准（SDK 已处理，`code != 0` 会返回携带该 code 的 error）。
+> **录音文件识别极速版（`/v3/flash_transcribe`）例外**：极速版单次请求可上传最大 100MB 音频，为避免服务端读完大 body 才鉴权并防止签名暴露在 URL 中，极速版将鉴权放在 **HTTP Header**（`X-TRTC-SdkAppId`、`X-TRTC-UserSig`），`request_id` 放在 URL query（`?request_id=...`），body 仅保留 `{"params":{...}}`（**不含 `auth` 块**）。签名算法不变，`X-TRTC-UserSig` 的 identifier 仍是该 `request_id`，详见下方[录音文件识别极速版](#录音文件识别极速版-v3flash_transcribe)。
+
+> **注意**：v3 离线鉴权失败（含极速版）都是 **HTTP 200 + `{"code":4002}`**，判断结果请一律以 body 的 `code` 为准（SDK 已处理，`code != 0` 会返回携带该 code 的 error）。
 
 ### 在线交互流程（建联 → 鉴权 → 识别）
 
@@ -318,6 +321,50 @@ sequenceDiagram
 | `silence_time` | int | 句前静音（ms） |
 | `language` / `language_b47` | string | 该句识别语言 |
 
+### 录音文件识别极速版 /v3/flash_transcribe
+
+同步识别：一次 HTTP 请求直接返回全量结果，不创建任务、不轮询、无回调。音频限制为 **100MB、2 小时**，更长音频请使用异步 `FileRecognizer`。使用 `v3.NewFlashRecognizer`：本地数据传原始 `[]byte`（**不要手动 base64**，由 SDK 内部编码并自动填 `source_type=1` / `data` / `data_len`），或传 HTTP(S) `URL`（`source_type=0`），二者必须且只能提供一个。
+
+鉴权走 **HTTP Header**（`X-TRTC-SdkAppId`、`X-TRTC-UserSig`，仅 `request_id` 在 URL query，query 不得携带任何业务参数），请求体为 `application/json; charset=utf-8` 的 `{"params":{...}}`（**不含 `auth` 块**，除 `data` 外参数上限 **256KB**）。
+
+```go
+req := &v3.FlashTranscribeRequest{
+    EngineModelType: "bigmodel",
+    VoiceFormat:     "wav",
+    Data:            audio, // 原始字节，SDK 内部 base64 编码
+    WordInfo:        1,
+    Language:        "zh",
+    // 可选：声纹认人模式 3（VoiceprintIDs 与 SpeakerRoles 至少传其一）
+    // SpeakerDiarization: v3.SpeakerDiarizationVoiceprint,
+    // SpeakerRoles: []v3.SpeakerRole{{RoleName: "teacher", AudioURL: "https://example.com/teacher.wav"}},
+}
+result, err := v3.NewFlashRecognizer(credential).Recognize(req)
+// URL 便捷调用：
+// result, err := v3.NewFlashRecognizer(credential).RecognizeURL("https://example.com/audio.wav", "wav", "bigmodel")
+```
+
+支持的 `params` 字段：
+
+| 参数 | 类型 | 默认 | 说明 |
+|------|------|------|------|
+| `engine_model_type` | string | **必填** | 引擎模型（≤64 字节）；推荐 `bigmodel`（配 `language`） |
+| `voice_format` | string | **必填** | `wav`/`pcm`/`mp3`/`m4a`/`aac`/`ogg-opus`/`silk`/`amr`/`speex` |
+| `source_type` | int | SDK 自动填写 | `0` URL / `1` 本地数据（base64） |
+| `url` / `data`+`data_len` | string / []byte | 二选一 | 音频 HTTP(S) 地址或原始字节（≤100MB / ≤2h，SDK 自动 base64） |
+| `first_channel_only` | *int | `1`（三态） | `1` 仅首声道 / 显式 `0` 分声道（不能与说话人分离同开） |
+| `speaker_diarization` | int | `0` | `0` 关 / `1` 匿名聚类 / `3` 声纹认人 |
+| `speaker_number` | int | `0` | 说话人数量提示，`0` 自动检测（非 0 需开启分离 `1` 或 `3`） |
+| `voiceprint_ids` | []string | 空 | 已注册声纹 ID 列表（仅模式 `3`，最多 1000 条） |
+| `speaker_roles` | []SpeakerRole | 空 | 临时声纹角色 `{"role_name","audio_url"}`（仅模式 `3`，最多 1000 条；模式 `3` 须至少提供 `voiceprint_ids` 或 `speaker_roles` 之一） |
+| `hotword_id` / `hotword_list` | string | 空 | 临时热词优先于词表 ID；最多 128 条 |
+| `filter_dirty` / `filter_modal` / `filter_punc` | int | `0` | 各支持 `0`/`1`/`2` |
+| `convert_num_mode` | *int | `1`（三态） | `1` 智能转换；`nil` 未设置，显式 `0` 关闭 |
+| `word_info` | int | `0` | `0` 不返回词 / `1` 词时间戳 / `2` 含标点时间戳 |
+| `input_sample_rate` / `sample_format` | int / string | 默认 PCM | 仅 PCM：可显式声明 `8000`；采样格式 `s16le`（默认）/`u8` |
+| `language` | string | 空 | 指定识别语言，空表示自动检测 |
+
+响应为 `code`、`message`、`request_id`、`audio_duration`（毫秒）和 `flash_result[]`；每个声道含 `channel_id`（从 0 开始）、`text`、`sentence_list[]`，句子含 `text`/`start_time`/`end_time`、可选 `speaker_id`（`0` 为合法值）、`speaker_role_name`（模式 3 命中时返回）和 `word_list[]`，时间均为毫秒。默认 HTTP 总超时 **775 秒**（170 秒大音频上传余量 + 605 秒服务端预算），可用 `SetHTTPClient` 覆盖。
+
 ### 错误码
 
 | code | 说明 | 常见触发 |
@@ -331,6 +378,8 @@ sequenceDiagram
 | `4008` | 超时 | 在线 15s 未发音频 / 首帧 3s 超时 |
 | `4010` | 未知文本消息 | 首帧 JSON 非法 / `type` 非 `start` |
 | `5000`/`5001`/`5002` | 服务端内部错误 | 无可用机器 / 调度失败，可重试 |
+| `4011` / `4012` | 音频太大 / 为空 | 极速版音频超过 100MB / 没有音频 |
+| `5003` | 识别超时 | 极速版同步识别超过服务端时间预算 |
 
 离线接口的 HTTP 状态码与 `code` 组合：参数错误 `400`、鉴权失败 **`200`**、并发超限 `429`、body 过大 `413`、调度失败 `503`——**一律以 body 的 `code` 为准**。
 
@@ -591,6 +640,7 @@ fmt.Println(status.Result, status.AudioDuration, status.ResultDetail)
 - **实时语音识别（v3）**：[`examples/v3_realtime_asr/`](./examples/v3_realtime_asr/)
 - **一句话识别（v3）**：[`examples/v3_sentence_asr/`](./examples/v3_sentence_asr/)
 - **录音文件识别（v3）**：[`examples/v3_file_asr/`](./examples/v3_file_asr/)
+- **录音文件识别极速版（v3 同步）**：[`examples/v3_flash_asr/`](./examples/v3_flash_asr/)
 - **实时语音识别（v2）**：[`examples/realtime_asr/`](./examples/realtime_asr/)
 - **一句话识别（v2）**：[`examples/sentence_asr/`](./examples/sentence_asr/)
 - **录音文件识别（v2）**：[`examples/file_asr/`](./examples/file_asr/)
