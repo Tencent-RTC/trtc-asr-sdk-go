@@ -670,6 +670,12 @@ func (r *SpeechRecognizer) Write(data []byte) error {
 // would self-block because callbacks run on the readLoop goroutine.
 func (r *SpeechRecognizer) Stop() error {
 	if !atomic.CompareAndSwapInt32(&r.state, stateRunning, stateStopping) {
+		if atomic.LoadInt32(&r.state) == stateStopped && !calledFromListenerCallback() {
+			// A natural final may finish the session between the caller deciding
+			// to stop and this CAS. Do not turn that successful completion into
+			// a spurious error. Terminal callbacks keep their existing error.
+			return nil
+		}
 		return common.NewASRError(common.ErrCodeNotStarted, "recognizer not running")
 	}
 
